@@ -48,6 +48,10 @@ with provider.get_object("memory-shared", "episodic/2026-05-21.md") as reader:
 - Module size floor: < 300 LOC per file.
 - IRSA assertion: `AWSObjectStorageProvider` fails loud if `use_irsa=True` and `AWS_WEB_IDENTITY_TOKEN_FILE` env var is missing.
 
+## Dependencies are hash-locked
+
+CI and `make install` install from `requirements/{runtime,dev}.lock` with `pip install --require-hashes`; nothing resolves a version range at build time, and a test (`tests/test_dependency_lock.py`) fails if a workflow installs unlocked or a lock drifts from `pyproject.toml`. Upgrades are deliberate: run `make lock` (needs `uv`; picks the newest releases at least 14 days old, override with `LOCK_MIN_AGE_DAYS`), review the diff, run the full gates, commit the lock with the change.
+
 ## License
 
 AGPL-3.0
