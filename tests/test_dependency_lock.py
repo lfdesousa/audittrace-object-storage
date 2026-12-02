@@ -217,6 +217,18 @@ RED_CASES: list[tuple[str, str, str]] = [
         "scripts/zz.sh",
         "python -m pip install --upgrade pip",
     ),
+    ("N7-python-mpip-attached", "scripts/zz.sh", "python -mpip install requests"),
+    (
+        "N8-python-m-pip-main",
+        "scripts/zz.sh",
+        "python -m pip.__main__ install requests",
+    ),
+    ("N7b-python-m-two-spaces", "scripts/zz.sh", "python -m  pip install requests"),
+    (
+        "N7c-python-mpip-internal",
+        "scripts/zz.sh",
+        "python -mpip._internal install requests",
+    ),
     (
         "G6e-venv-path-pip",
         "scripts/zz.sh",
