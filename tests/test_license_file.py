@@ -1,4 +1,4 @@
-"""WU-P P6 -- the repo ships the licence text it declares.
+"""The repo ships the licence text it declares.
 
 ``pyproject.toml`` declares ``license = {text = "AGPL-3.0"}``; the repository
 must carry the matching GNU AGPL v3 text. The pinned digest is the canonical
