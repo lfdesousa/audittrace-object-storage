@@ -1,0 +1,5 @@
+# Build backend + installer, hash-locked (requirements/build.lock). Keep the first two
+# lines equal to [build-system].requires in pyproject.toml (a test asserts it).
+setuptools>=61.0
+wheel
+pip

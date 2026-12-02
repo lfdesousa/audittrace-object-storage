@@ -27,6 +27,7 @@ compile() {
     "$@" -o "$out"
 }
 
+compile requirements/build.lock requirements/build.in
 compile requirements/runtime.lock pyproject.toml
 compile requirements/dev.lock pyproject.toml --extra dev
-echo "locks regenerated (exclude-newer $CUTOFF): requirements/{runtime,dev}.lock"
+echo "locks regenerated (exclude-newer $CUTOFF): requirements/{build,runtime,dev}.lock"

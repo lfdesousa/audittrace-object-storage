@@ -1,0 +1,335 @@
+"""Install-path scanner for the dependency-lock guard (denies by token, not by intent).
+
+One chokepoint rule: every command that can install or download a Python
+package, in any file that can run in CI or build the image, must be one of two
+forms, and anything else is a violation:
+
+* hash-locked: ``--require-hashes -r requirements/<name>.lock`` and nothing
+  positional (so a stray requirement cannot ride along);
+* a ``--no-deps --no-build-isolation`` install of exactly ONE target that is
+  ``.``, ``-e .`` or the single commit-pinned git package. The backend that
+  builds it is the hash-locked one installed before it.
+
+Every ``-r``/``-c`` spelling (attached ``-rFILE``, ``--requirement=FILE``,
+clustered ``-qr``, ``-c``, ``--constraint=FILE``), every pip configuration
+environment variable except two benign ones, and every other installer or build
+front-end (uv, pipx, poetry, ``python -m build`` ...) is refused outright.
+
+This catches DRIFT (an edit that adds an unlocked install), not a determined
+adversary: ``curl | sh`` and an install hidden in an escaped YAML scalar are
+declared residuals. Pure functions: ``scan_files`` reads the tree,
+``violations`` judges a ``{relative path: text}`` mapping, so a test can edit the
+mapping in memory and prove each guard turns red.
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+#: Directories never scanned (not part of the shipped tree).
+_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+        "build",
+        "dist",
+        "htmlcov",
+    }
+)
+
+#: Verbs that fetch or install packages.
+_VERBS = ("install", "download", "wheel")
+
+#: The two pip environment settings that cannot change what is installed.
+BENIGN_PIP_ENV = frozenset({"PIP_NO_CACHE_DIR", "PIP_DISABLE_PIP_VERSION_CHECK"})
+
+_FLAGS = frozenset(
+    {
+        "--require-hashes",
+        "--no-deps",
+        "--no-build-isolation",
+        "--no-cache-dir",
+        "--disable-pip-version-check",
+        "--user",
+        "-q",
+        "--quiet",
+    }
+)
+_VALUE_FLAGS = frozenset(
+    {
+        "--only-binary",
+        "--platform",
+        "--python-version",
+        "--abi",
+        "--implementation",
+        "--dest",
+        "-d",
+    }
+)
+
+_PIP_TOKEN = re.compile(r"^(?:.*/)?pip[\d.]*$")
+_LOCK_TARGET = re.compile(
+    r"^requirements/(?P<name>[a-z][a-z0-9_-]*|\$\{?[A-Za-z_]+\}?)\.lock$"
+)
+
+# A pip-shaped invocation: a pip path, ``python -m pip``, ``uv pip``, or ANY
+# shell/make variable standing where pip would, followed (within four words)
+# by an install verb.
+_INVOCATION = re.compile(
+    r"""(?<![\w.$-])
+    (?:
+        (?:[\w./~${}()-]*/)?pipx?[\d.]*
+      | (?:[\w./~-]*/)?(?:python|py)[\d.]*(?:\s+-\S+)*?\s+-m\s+pip[\d.]*
+      | uv\s+pip
+      | "?\$\{?\w+\}?"?
+      | \$\(\w+\)
+    )
+    (?:\s+\S+){0,4}?\s+(?:install|download|wheel)\b""",
+    re.VERBOSE,
+)
+
+# Installers and build front-ends that have no place here at all.
+_FORBIDDEN = re.compile(
+    r"""(?<![\w.-])(?:
+        (?:poetry|pdm|pipenv|conda|mamba|micromamba|pipx)\s+(?:install|add|run|sync|update)
+      | uv\s+(?:add|sync|run|tool|venv|pip\s+sync)
+      | python[\d.]*\s+-m\s+(?:build|ensurepip|venv\s+\S*\s*--upgrade-deps)
+      | python[\d.]*\s+\S*setup\.py\s+(?:install|develop)
+      | pyproject-build
+      | virtualenv\s+--(?:download|upgrade-embed-wheels)
+      | --install-types
+      | --upgrade-deps
+    )""",
+    re.VERBOSE,
+)
+_PIP_ENV = re.compile(r"(?<![\w$])(PIP_[A-Z0-9_]+)\s*[:=]")
+_SEPARATORS = re.compile(r"\s*(?:&&|\|\||;|\||\)|`)\s*")
+_CONFIG_NAMES = frozenset({"pip.conf", "pip.ini"})
+
+
+def _relevant(rel: str) -> bool:
+    parts = rel.split("/")
+    name = parts[-1]
+    if rel.startswith(".github/workflows/") and name.endswith((".yml", ".yaml")):
+        return True
+    if rel.startswith(".github/actions/"):
+        return True
+    if rel.startswith("scripts/"):
+        return True
+    lowered = name.lower()
+    return (
+        lowered in {"makefile", "gnumakefile"}
+        or lowered.endswith(".mk")
+        or lowered.startswith("dockerfile")
+        or lowered.endswith(".dockerfile")
+        or name in _CONFIG_NAMES
+    )
+
+
+def scan_files(root: Path) -> dict[str, str]:
+    """Every installer-relevant file under ``root`` as text (bytes that are not
+    UTF-8 are replaced, never dropped, so a file cannot hide by encoding)."""
+    found: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        rel_parts = path.relative_to(root).parts
+        if any(p in _SKIP_DIRS or p.endswith(".egg-info") for p in rel_parts):
+            continue
+        if not path.is_file():
+            continue
+        rel = "/".join(rel_parts)
+        if _relevant(rel):
+            found[rel] = path.read_bytes().decode("utf-8", errors="replace")
+    return found
+
+
+def logical_lines(text: str) -> list[str]:
+    """Join backslash continuations, drop comment lines and trailing comments."""
+    joined = re.sub(r"\\\r?\n\s*", " ", text)
+    out: list[str] = []
+    for raw in joined.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        out.append(re.sub(r"\s+#\s.*$", "", line))
+    return out
+
+
+@dataclass
+class _Args:
+    """What the words after the install verb amount to."""
+
+    flags: set[str] = field(default_factory=set)
+    reqs: list[str] = field(default_factory=list)
+    targets: list[str] = field(default_factory=list)
+
+
+def _consume(into: _Args, arg: str, nxt: str) -> int | str:  # noqa: PLR0911
+    """Take one word (and its value word if it has one); return how many words
+    were used, or the reason the word is refused. Flat on purpose: one branch
+    per spelling, so a reader can check each spelling against the table."""
+    if arg in ("-r", "--requirement"):
+        into.reqs.append(nxt)
+        return 2
+    if arg.startswith("--requirement="):
+        into.reqs.append(arg.split("=", 1)[1])
+        return 1
+    if arg.startswith("-r") and not arg.startswith("--"):
+        into.reqs.append(arg[2:])  # -rFILE; a cluster such as -qr fails the lock check
+        return 1
+    if arg.startswith("--constraint") or (
+        arg.startswith("-c") and not arg.startswith("--")
+    ):
+        return "constraint files are refused"
+    if arg in ("-e", "--editable"):
+        into.targets.append(nxt)
+        return 2
+    if arg.startswith("--editable="):
+        into.targets.append(arg.split("=", 1)[1])
+        return 1
+    if arg in _FLAGS:
+        into.flags.add(arg)
+        return 1
+    if arg.split("=", 1)[0] in _VALUE_FLAGS:
+        return 1 if "=" in arg else 2
+    if arg.startswith("-"):
+        return f"option not allowed: {arg}"
+    into.targets.append(arg)
+    return 1
+
+
+def _parse_args(args: list[str]) -> _Args | str:
+    parsed = _Args()
+    i = 0
+    while i < len(args):
+        step = _consume(parsed, args[i], args[i + 1] if i + 1 < len(args) else "")
+        if isinstance(step, str):
+            return step
+        i += step
+    return parsed
+
+
+def _split(cmd: str) -> tuple[str, list[str]] | str:
+    """The install verb and the words after it, or why the command is refused."""
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return "unparseable quoting"
+    verb_at = next((i for i, t in enumerate(tokens) if t in _VERBS), None)
+    if verb_at is None:
+        return "no install verb found"
+    pre = tokens[:verb_at]
+    tool_at = max(
+        (i for i, t in enumerate(pre) if _PIP_TOKEN.match(t) or t == "pip"),
+        default=0,
+    )
+    for tok in pre[tool_at + 1 :]:
+        if tok not in _FLAGS:
+            return f"unexpected option before the verb: {tok}"
+    return tokens[verb_at], tokens[verb_at + 1 :]
+
+
+def _judge(
+    cmd: str,
+    locks: frozenset[str],
+    vcs: re.Pattern[str] | None,
+    var_targets: frozenset[str],
+) -> str | None:
+    """Return a reason the command is not an allowed form, or None."""
+    split = _split(cmd)
+    if isinstance(split, str):
+        return split
+    verb, words = split
+    parsed = _parse_args(words)
+    if isinstance(parsed, str):
+        return parsed
+    if parsed.reqs:
+        return _judge_locked(parsed, locks)
+    if verb != "install":
+        return f"{verb} is allowed only from a hash-locked requirements file"
+    return _judge_local(parsed, vcs, var_targets)
+
+
+def _judge_locked(parsed: _Args, locks: frozenset[str]) -> str | None:
+    if "--require-hashes" not in parsed.flags:
+        return "a requirements file without --require-hashes"
+    if parsed.targets:
+        return f"a positional requirement beside the lock: {parsed.targets[0]}"
+    for req in parsed.reqs:
+        match = _LOCK_TARGET.match(req)
+        if match is None:
+            return f"requirements file is not requirements/<name>.lock: {req}"
+        name = match.group("name")
+        if not name.startswith("$") and f"{name}.lock" not in locks:
+            return f"no such lock file: {req}"
+    return None
+
+
+def _judge_local(
+    parsed: _Args, vcs: re.Pattern[str] | None, var_targets: frozenset[str]
+) -> str | None:
+    if "--no-deps" not in parsed.flags:
+        return "an install that is neither hash-locked nor --no-deps"
+    if "--no-build-isolation" not in parsed.flags:
+        return "--no-deps install without --no-build-isolation (unlocked backend)"
+    if len(parsed.targets) != 1:
+        return f"expected exactly one install target, got {parsed.targets}"
+    target = parsed.targets[0]
+    if target == "." or target in var_targets:
+        return None
+    if vcs is not None and vcs.fullmatch(target):
+        return None
+    return f"install target is not '.', -e '.' or the pinned git package: {target}"
+
+
+def violations(
+    files: Mapping[str, str],
+    *,
+    locks: Iterable[str],
+    vcs: re.Pattern[str] | None = None,
+    var_targets: Mapping[str, frozenset[str]] | None = None,
+) -> list[str]:
+    """Every violation in ``files``; an empty list means the tree is clean.
+
+    ``locks`` names the files in ``requirements/`` (``dev.lock`` ...). ``vcs``
+    matches the one allowed commit-pinned git requirement. ``var_targets`` maps
+    a file to the shell variables it may pass as the single install target.
+    """
+    lockset = frozenset(locks)
+    var_targets = var_targets or {}
+    found: list[str] = []
+    for rel, text in sorted(files.items()):
+        if rel.rsplit("/", 1)[-1] in _CONFIG_NAMES:
+            found.append(f"{rel}: pip configuration file")
+        for line in logical_lines(text):
+            for env in _PIP_ENV.findall(line):
+                if env not in BENIGN_PIP_ENV:
+                    found.append(f"{rel}: pip environment setting {env}: {line[:80]}")
+            if _FORBIDDEN.search(line):
+                found.append(
+                    f"{rel}: forbidden installer or build front-end: {line[:80]}"
+                )
+            # Make's $(VAR) is a plain variable, not a command substitution.
+            plain = re.sub(r"\$\((\w+)\)", r"${\1}", line)
+            for segment in _SEPARATORS.split(plain):
+                for match in _INVOCATION.finditer(segment):
+                    reason = _judge(
+                        segment[match.start() :],
+                        lockset,
+                        vcs,
+                        var_targets.get(rel, frozenset()),
+                    )
+                    if reason:
+                        found.append(
+                            f"{rel}: {reason}: {segment[match.start() :][:80]}"
+                        )
+    return found

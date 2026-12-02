@@ -50,7 +50,7 @@ with provider.get_object("memory-shared", "episodic/2026-05-21.md") as reader:
 
 ## Dependencies are hash-locked
 
-CI and `make install` install from `requirements/{runtime,dev}.lock` with `pip install --require-hashes`; nothing resolves a version range at build time, and a test (`tests/test_dependency_lock.py`) fails if a workflow installs unlocked or a lock drifts from `pyproject.toml`. Upgrades are deliberate: run `make lock` (needs `uv`; picks the newest releases at least 14 days old, override with `LOCK_MIN_AGE_DAYS`), review the diff, run the full gates, commit the lock with the change.
+CI and `make install` go through `scripts/install-locked.sh`: the build backend and pip itself from `requirements/build.lock`, the dependencies from `requirements/{runtime,dev}.lock`, all with `pip install --require-hashes`; the project is then installed with `--no-deps --no-build-isolation`, building with the locked backend. Nothing resolves a version range at build time, and a test (`tests/test_dependency_lock.py`) fails if any workflow, composite action, Makefile, Dockerfile or script installs anything else, or if a lock drifts from `pyproject.toml`. Upgrades are deliberate: run `make lock` (needs `uv`; picks the newest releases at least 14 days old, override with `LOCK_MIN_AGE_DAYS`), review the diff, run the full gates, commit the lock with the change.
 
 ## License
 
