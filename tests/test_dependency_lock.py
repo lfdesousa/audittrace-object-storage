@@ -30,7 +30,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from _dep_lock_scan import logical_lines, scan_files, violations
+from _dep_lock_scan import decoded_runs, logical_lines, scan_files, violations
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
@@ -171,6 +171,23 @@ def test_the_scan_reaches_every_installing_file() -> None:
     judged = sum(1 for text in files.values() for _ in logical_lines(text))
     assert judged > 50, "the scan must have read real content"
 
+
+# A workflow step whose command is not spelled out in the file's raw text: the
+# YAML decodes it to ``echo x && pip install requests`` (reviewer B8, B9, B10).
+_YAML_HEAD = "jobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n"
+YAML_ESCAPED = _YAML_HEAD + '      - run: "echo x && pip \\x69nstall requests"'
+YAML_ESCAPED_UNICODE = (
+    _YAML_HEAD + '      - run: "echo x && \\u0070ip install requests"'
+)
+YAML_FOLDED = (
+    _YAML_HEAD + "      - run: >-\n          echo x && pip\n          install requests"
+)
+YAML_PLAIN = _YAML_HEAD + "      - run: echo x && pip\n          install requests"
+_PY_LIST = "subprocess.check_call([sys.executable, '-m', 'pip', 'install', 'requests'])"
+_PY_LIST_SPREAD = (
+    'subprocess.check_call(\n    [\n        sys.executable,\n        "-m",\n'
+    '        "pip",\n        "install",\n        "requests",\n    ]\n)'
+)
 
 #: (id, file, text): each must introduce a violation. Reviewer neuters G1-G18.
 RED_CASES: list[tuple[str, str, str]] = [
@@ -343,6 +360,65 @@ RED_CASES: list[tuple[str, str, str]] = [
         "scripts/zz.sh",
         'pip install --no-deps --no-build-isolation "',
     ),
+    # round 3 (L1-r2): every spelling the reviewer found green, one case each.
+    (
+        "B7-heredoc-python-list-form",
+        "scripts/zz.sh",
+        f"python - <<'EOF'\n{_PY_LIST}\nEOF",
+    ),
+    ("B8-yaml-escaped-scalar", ".github/workflows/zz.yml", YAML_ESCAPED),
+    ("B8b-yaml-escaped-unicode", ".github/workflows/zz.yml", YAML_ESCAPED_UNICODE),
+    ("B8c-yaml-escaped-in-an-action", ".github/actions/zz/action.yaml", YAML_ESCAPED),
+    ("B9-yaml-folded-scalar", ".github/workflows/zz.yml", YAML_FOLDED),
+    ("B10-yaml-plain-multiline-scalar", ".github/workflows/zz.yaml", YAML_PLAIN),
+    (
+        "B13-setup-py-option-before-develop",
+        "scripts/zz.sh",
+        "python setup.py -q develop",
+    ),
+    ("B13b-setup-py-bare-install", "scripts/zz.sh", "./setup.py --quiet install"),
+    (
+        "B15-python-c-list-form",
+        "scripts/zz.sh",
+        f'python -c "import subprocess, sys; {_PY_LIST}"',
+    ),
+    ("B15b-list-form-spread-over-lines", "scripts/zz.py", _PY_LIST_SPREAD),
+    (
+        "B15c-list-form-pip-install",
+        "scripts/zz.py",
+        'subprocess.run(["pip", "install", "requests"])',
+    ),
+    (
+        "B16-pip-main",
+        "scripts/zz.sh",
+        "python -c \"import pip; pip.main(['install', 'requests'])\"",
+    ),
+    ("B16b-pip-internal", "scripts/zz.py", "from pip._internal.cli.main import main"),
+    ("B16c-runpy-pip", "scripts/zz.py", 'runpy.run_module("pip", run_name="__main__")'),
+    (
+        "B16d-importlib-pip",
+        "scripts/zz.py",
+        'importlib.import_module("pip._internal.cli.main")',
+    ),
+    ("B16e-ensurepip-bootstrap", "scripts/zz.py", "ensurepip.bootstrap(upgrade=True)"),
+    ("B17-easy_install", "scripts/zz.sh", "easy_install requests"),
+    ("B17b-python-m-easy_install", "scripts/zz.sh", "python -m easy_install requests"),
+    ("B18-uvx", "scripts/zz.sh", "uvx ruff check src/"),
+    ("B18b-uv-tool-run", "scripts/zz.sh", "uv tool run ruff check src/"),
+    ("B18c-python-m-uv", "scripts/zz.sh", "python -m uv pip install requests"),
+    ("B21-boot-script-list-form", "scripts/zz_boot.py", _PY_LIST),
+    ("B21b-python-outside-scripts", "tools/zz_boot.py", _PY_LIST),
+    ("dockerfile-exec-form", "Dockerfile", 'RUN ["pip", "install", "requests"]'),
+    (
+        "L3c-make-ignore-prefix",
+        "Makefile",
+        "zz:\n\t-bash scripts/install-locked.sh ./.venv/bin/pip dev",
+    ),
+    (
+        "L3c-make-ignore-prefix-after-at",
+        "Makefile",
+        "zz:\n\t@-bash scripts/install-locked.sh ./.venv/bin/pip dev",
+    ),
 ]
 
 
@@ -354,8 +430,9 @@ def test_each_unlocked_form_is_refused(path: str, text: str) -> None:
 
 
 GREEN_FORMS = [
+    "pip install --require-hashes --force-reinstall -r requirements/dev.lock",
     "pip install --require-hashes -r requirements/dev.lock",
-    '"$PIP" install --require-hashes -r "requirements/${KIND}.lock"',
+    '"$PIP" install --require-hashes --force-reinstall -r "requirements/${KIND}.lock"',
     "pip install --require-hashes -r requirements/build.lock",
     "pip install --no-deps --no-build-isolation .",
     "pip install --no-deps --no-build-isolation -e .",
@@ -400,14 +477,19 @@ def test_the_walk_finds_every_kind_of_file_and_skips_the_environment(
         ".venv/scripts/skip.sh",
         "node_modules/scripts/skip.sh",
         "README.md",
-        "src/x.py",
     ):
         path = tmp_path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("pip install requests\n")
+    # Application source is scanned too, but only for Python-level pip calls.
+    app = tmp_path / "src" / "x.py"
+    app.parent.mkdir(parents=True)
+    app.write_text('"""Run pip install requests first."""\n')
     found = scan_files(tmp_path)
+    assert not [v for v in judge(found) if v.startswith("src/x.py")], "docstring prose"
     assert sorted(found) == sorted(
         [
+            "src/x.py",
             ".github/actions/x/action.yml",
             ".github/actions/x/run.sh",
             ".github/workflows/a.yml",
@@ -492,9 +574,12 @@ def _pip_commands(text: str) -> list[str]:
 
 def test_the_install_script_installs_the_locked_backend_first() -> None:
     cmds = _pip_commands(INSTALL_SCRIPT.read_text())
-    assert cmds[0] == '"$PIP" install --require-hashes -r requirements/build.lock', cmds
+    assert (
+        cmds[0]
+        == '"$PIP" install --require-hashes --force-reinstall -r requirements/build.lock'
+    ), cmds
     assert cmds[1].startswith(
-        '"$PIP" install --require-hashes -r "requirements/${KIND}.lock"'
+        '"$PIP" install --require-hashes --force-reinstall -r "requirements/${KIND}.lock"'
     )
     later = cmds[2:]
     assert len(later) == 1, later  # the editable project
@@ -504,11 +589,12 @@ def test_the_install_script_installs_the_locked_backend_first() -> None:
 def test_neuter_the_script_drops_the_locked_backend_step() -> None:
     text = INSTALL_SCRIPT.read_text()
     broken = text.replace(
-        '"$PIP" install --require-hashes -r requirements/build.lock\n', ""
+        '"$PIP" install --require-hashes --force-reinstall -r requirements/build.lock\n',
+        "",
     )
     assert (
         _pip_commands(broken)[0]
-        != '"$PIP" install --require-hashes -r requirements/build.lock'
+        != '"$PIP" install --require-hashes --force-reinstall -r requirements/build.lock'
     )
 
 
@@ -606,3 +692,42 @@ def test_neuter_stripped_hashes_are_detected() -> None:
 
 def test_neuter_empty_lock_is_detected() -> None:
     assert any("zero packages" in p for p in staleness_problems("", [], "dev"))
+
+
+# ── round 3: decoded YAML, Python-level pip, make "-", declared residuals ──
+
+
+@pytest.mark.parametrize(
+    "text",
+    [YAML_ESCAPED, YAML_ESCAPED_UNICODE, YAML_FOLDED, YAML_PLAIN],
+    ids=["x", "u", ">-", "plain"],
+)
+def test_a_yaml_escaped_folded_or_plain_run_decodes_to_the_command_it_runs(
+    text: str,
+) -> None:
+    """Positive control for B8-B10: the raw text hides the command, the decode shows it."""
+    assert decoded_runs(".github/workflows/zz.yml", text) == [
+        "echo x && pip install requests"
+    ]
+    assert "pip install" not in text
+
+
+def test_text_that_is_not_yaml_decodes_to_nothing_and_a_non_workflow_is_not_decoded() -> (
+    None
+):
+    assert decoded_runs(".github/workflows/zz.yml", "a: [unclosed") == []
+    assert decoded_runs("scripts/zz.sh", YAML_PLAIN) == []
+
+
+def test_the_real_workflows_decode_to_run_strings() -> None:
+    decoded = [
+        run for rel, text in real_files().items() for run in decoded_runs(rel, text)
+    ]
+    assert len(decoded) >= 3, "the decode must reach the real workflows"
+
+
+def test_the_declared_residuals_are_named_in_the_readme_and_are_not_refused() -> None:
+    readme = " ".join((ROOT / "README.md").read_text().split())
+    for named in ("`curl ... | sh`", "`with:` inputs"):
+        assert named in readme, named
+    assert judge({"scripts/zz.sh": "curl -fsSL https://x.invalid/i.sh | sh"}) == []

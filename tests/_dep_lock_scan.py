@@ -15,9 +15,16 @@ clustered ``-qr``, ``-c``, ``--constraint=FILE``), every pip configuration
 environment variable except two benign ones, and every other installer or build
 front-end (uv, pipx, poetry, ``python -m build`` ...) is refused outright.
 
+Workflow and composite-action ``run:`` strings are judged DECODED (yaml.safe_load:
+escaped, folded and plain multi-line scalars), and every scanned file is also
+searched for Python-level calls into pip (list form ``["pip", "install"]``,
+``-m pip`` as list items, ``pip.main``, ``runpy``/``importlib`` on pip); a ``.py`` outside ``scripts/`` is searched for those calls only.
+
 This catches DRIFT (an edit that adds an unlocked install), not a determined
-adversary: ``curl | sh`` and an install hidden in an escaped YAML scalar are
-declared residuals. Pure functions: ``scan_files`` reads the tree,
+adversary. Declared residuals, named in the README: ``curl ... | sh`` (a
+program fetched and run, not a pip command), a pre-commit hook's
+``additional_dependencies`` (pre-commit does not run in CI), and a third-party
+action that installs through its ``with:`` inputs. Pure functions: ``scan_files`` reads the tree,
 ``violations`` judges a ``{relative path: text}`` mapping, so a test can edit the
 mapping in memory and prove each guard turns red.
 """
@@ -29,6 +36,8 @@ import shlex
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import yaml
 
 #: Directories never scanned (not part of the shipped tree).
 _SKIP_DIRS = frozenset(
@@ -58,6 +67,7 @@ _FLAGS = frozenset(
         "--require-hashes",
         "--no-deps",
         "--no-build-isolation",
+        "--force-reinstall",
         "--no-cache-dir",
         "--disable-pip-version-check",
         "--user",
@@ -103,8 +113,10 @@ _FORBIDDEN = re.compile(
     r"""(?<![\w.-])(?:
         (?:poetry|pdm|pipenv|conda|mamba|micromamba|pipx)\s+(?:install|add|run|sync|update)
       | uv\s+(?:add|sync|run|tool|venv|pip\s+sync)
-      | python[\d.]*\s+-m\s+(?:build|ensurepip|venv\s+\S*\s*--upgrade-deps)
-      | python[\d.]*\s+\S*setup\.py\s+(?:install|develop)
+      | uvx\b
+      | easy_install[\d.]*\b
+      | python[\d.]*\s+-m\s+(?:build|ensurepip|easy_install|uv\b|venv\s+\S*\s*--upgrade-deps)
+      | \S*setup\.py\b[^\n;&|]*?\s(?:install|develop|easy_install)\b
       | pyproject-build
       | virtualenv\s+--(?:download|upgrade-embed-wheels)
       | --install-types
@@ -112,9 +124,33 @@ _FORBIDDEN = re.compile(
     )""",
     re.VERBOSE,
 )
+
+#: Python-level ways to run pip without a shell word "pip install": the list
+#: form (``["pip", "install"]``, ``[sys.executable, "-m", "pip", ...]``), the
+#: in-process entry points, and an import of pip by name. Matched on the whole
+#: text so a list spread over several lines is still seen.
+_PYTHON_PIP_CALLS = re.compile(
+    r"""(?:
+        ["']pip[\d.]*["']\s*,\s*["'](?:install|download|wheel)["']
+      | ["']-m["']\s*,\s*["']pip
+      | \bpip\s*\.\s*(?:main|_internal)\b
+      | \bensurepip\s*\.\s*bootstrap\b
+      | \b(?:runpy\.run_module|importlib\.import_module|__import__)\s*\(\s*["']pip\b
+    )""",
+    re.VERBOSE,
+)
+
+#: A make recipe line that ignores its own failure (``-`` prefix) and installs.
+_MAKE_IGNORED_INSTALL = re.compile(
+    r"^\t[@+]*-[@+-]*\s*\S.*\b(?:install|download|wheel)\b", re.MULTILINE
+)
 _PIP_ENV = re.compile(r"(?<![\w$])(PIP_[A-Z0-9_]+)\s*[:=]")
 _SEPARATORS = re.compile(r"\s*(?:&&|\|\||;|\||\)|`)\s*")
 _CONFIG_NAMES = frozenset({"pip.conf", "pip.ini"})
+
+
+#: The guard's own files name every forbidden spelling on purpose.
+_GUARD_FILES = frozenset({"_dep_lock_scan.py", "test_dependency_lock.py"})
 
 
 def _relevant(rel: str) -> bool:
@@ -127,6 +163,10 @@ def _relevant(rel: str) -> bool:
     if rel.startswith("scripts/"):
         return True
     lowered = name.lower()
+    if lowered.endswith(".sh") or (
+        lowered.endswith(".py") and name not in _GUARD_FILES
+    ):
+        return True
     return (
         lowered in {"makefile", "gnumakefile"}
         or lowered.endswith(".mk")
@@ -291,6 +331,74 @@ def _judge_local(
     return f"install target is not '.', -e '.' or the pinned git package: {target}"
 
 
+def decoded_runs(rel: str, text: str) -> list[str]:
+    """Every ``run:`` string of a workflow or composite action, as YAML decodes it
+    (escapes resolved, folded and plain multi-line scalars joined), so a command
+    that is not spelled out in the file's raw text is still seen. Text that is
+    not valid YAML is not a workflow GitHub can run: nothing to decode."""
+    if not (rel.startswith(".github/") and rel.endswith((".yml", ".yaml"))):
+        return []
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return []
+    runs: list[str] = []
+    stack: list[object] = [document]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "run" and isinstance(value, str):
+                    runs.append(value)
+                else:
+                    stack.append(value)
+        elif isinstance(node, list):
+            stack.extend(node)
+    return runs
+
+
+def _is_make(rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1].lower()
+    return name in {"makefile", "gnumakefile"} or name.endswith(".mk")
+
+
+def _scan_text(
+    rel: str,
+    text: str,
+    lockset: frozenset[str],
+    vcs: re.Pattern[str] | None,
+    var_targets: frozenset[str],
+    *,
+    python_only: bool = False,
+) -> list[str]:
+    found: list[str] = []
+    code = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    for match in _PYTHON_PIP_CALLS.finditer(code):
+        found.append(f"{rel}: a Python-level call into pip: {match.group(0)[:80]}")
+    if python_only:
+        return found
+    if _is_make(rel):
+        joined = re.sub(r"\\\r?\n\s*", " ", text)
+        for match in _MAKE_IGNORED_INSTALL.finditer(joined):
+            found.append(
+                f"{rel}: make ignores a failing install line: {match.group(0)[:80]}"
+            )
+    for line in logical_lines(text):
+        for env in _PIP_ENV.findall(line):
+            if env not in BENIGN_PIP_ENV:
+                found.append(f"{rel}: pip environment setting {env}: {line[:80]}")
+        if _FORBIDDEN.search(line):
+            found.append(f"{rel}: forbidden installer or build front-end: {line[:80]}")
+        # Make's $(VAR) is a plain variable, not a command substitution.
+        plain = re.sub(r"\$\((\w+)\)", r"${\1}", line)
+        for segment in _SEPARATORS.split(plain):
+            for match in _INVOCATION.finditer(segment):
+                reason = _judge(segment[match.start() :], lockset, vcs, var_targets)
+                if reason:
+                    found.append(f"{rel}: {reason}: {segment[match.start() :][:80]}")
+    return found
+
+
 def violations(
     files: Mapping[str, str],
     *,
@@ -303,6 +411,7 @@ def violations(
     ``locks`` names the files in ``requirements/`` (``dev.lock`` ...). ``vcs``
     matches the one allowed commit-pinned git requirement. ``var_targets`` maps
     a file to the shell variables it may pass as the single install target.
+    Each workflow ``run:`` string is judged twice: raw text and decoded YAML.
     """
     lockset = frozenset(locks)
     var_targets = var_targets or {}
@@ -310,26 +419,12 @@ def violations(
     for rel, text in sorted(files.items()):
         if rel.rsplit("/", 1)[-1] in _CONFIG_NAMES:
             found.append(f"{rel}: pip configuration file")
-        for line in logical_lines(text):
-            for env in _PIP_ENV.findall(line):
-                if env not in BENIGN_PIP_ENV:
-                    found.append(f"{rel}: pip environment setting {env}: {line[:80]}")
-            if _FORBIDDEN.search(line):
-                found.append(
-                    f"{rel}: forbidden installer or build front-end: {line[:80]}"
-                )
-            # Make's $(VAR) is a plain variable, not a command substitution.
-            plain = re.sub(r"\$\((\w+)\)", r"${\1}", line)
-            for segment in _SEPARATORS.split(plain):
-                for match in _INVOCATION.finditer(segment):
-                    reason = _judge(
-                        segment[match.start() :],
-                        lockset,
-                        vcs,
-                        var_targets.get(rel, frozenset()),
-                    )
-                    if reason:
-                        found.append(
-                            f"{rel}: {reason}: {segment[match.start() :][:80]}"
-                        )
-    return found
+        allowed = var_targets.get(rel, frozenset())
+        # Application source (a .py outside scripts/) is searched only for
+        # Python-level calls into pip: its docstrings may say "pip install".
+        python_only = rel.endswith(".py") and not rel.startswith("scripts/")
+        for body in (text, *decoded_runs(rel, text)):
+            found.extend(
+                _scan_text(rel, body, lockset, vcs, allowed, python_only=python_only)
+            )
+    return list(dict.fromkeys(found))
