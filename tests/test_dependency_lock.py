@@ -229,6 +229,24 @@ RED_CASES: list[tuple[str, str, str]] = [
         "scripts/zz.sh",
         "python -mpip._internal install requests",
     ),
+    ("N9-python-cluster-Impip", "scripts/zz.sh", "python -Impip install requests"),
+    ("N9b-python-cluster-Esmpip", "scripts/zz.sh", "python -Esmpip install requests"),
+    (
+        "N10-python-valued-W-mpip",
+        "scripts/zz.sh",
+        "python -W ignore -mpip install requests",
+    ),
+    (
+        "N10b-python-valued-X-mpip",
+        "scripts/zz.sh",
+        "python -X utf8 -mpip install requests",
+    ),
+    ("N11-python-m-single-quoted", "scripts/zz.sh", "python -m 'pip' install requests"),
+    (
+        "N11b-python-m-double-quoted",
+        "scripts/zz.sh",
+        'python -m "pip" install requests',
+    ),
     (
         "G6e-venv-path-pip",
         "scripts/zz.sh",

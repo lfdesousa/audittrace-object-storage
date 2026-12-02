@@ -95,11 +95,15 @@ _LOCK_TARGET = re.compile(
 # A pip-shaped invocation: a pip path, ``python -m pip``, ``uv pip``, or ANY
 # shell/make variable standing where pip would, followed (within four words)
 # by an install verb.
+# After ``python``/``py`` the rule is the AuditTrace-AI one (tests/_g4_scan.py
+# PIP_RX): ANY word that carries ``pip`` not followed by e or i, so option clusters
+# (``-Impip``, ``-Esmpip``), valued options (``-W ignore -mpip``) and quoted names
+# (``-m 'pip'``) are all found; ``pipeline``/``ensurepip`` are not pip.
 _INVOCATION = re.compile(
     r"""(?<![\w.$-])
     (?:
         (?:[\w./~${}()-]*/)?pipx?[\d.]*
-      | (?:[\w./~-]*/)?(?:python|py)[\d.]*(?:\s+-\S+)*?\s+-m\s*pip[\w.]*
+      | (?:[\w./~-]*/)?(?:python|py)[\d.]*(?:\s+\S+)*?\s+\S*?pip(?![ei])[\w.]*["']?
       | uv\s+pip
       | "?\$\{?\w+\}?"?
       | \$\(\w+\)
