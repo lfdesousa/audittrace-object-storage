@@ -1,4 +1,4 @@
-.PHONY: help venv install lint format typecheck test test-cov clean
+.PHONY: help venv install lock lint format typecheck test test-cov clean
 
 help: ## Show this help message
 	@echo 'Usage: make <target>'
@@ -13,9 +13,11 @@ venv: ## Create virtual environment
 
 install: venv ## Install all dependencies (including dev)
 	@echo "📦 Installing dependencies..."
-	@.venv/bin/pip install --upgrade pip
-	@.venv/bin/pip install -e ".[dev]"
+	@bash scripts/install-locked.sh .venv/bin/pip dev
 	@echo "✅ Dependencies installed"
+
+lock: ## Regenerate requirements/*.lock (hash-locked, uv; deliberate upgrade). UV=/path/to/uv LOCK_MIN_AGE_DAYS=14
+	@bash scripts/lock.sh
 
 lint: ## Run linting and formatting check
 	@echo "🔍 Running linter..."
