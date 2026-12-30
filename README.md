@@ -10,7 +10,7 @@ Anchors [ADR-006](https://github.com/lfdesousa/audittrace-deployment/blob/main/d
 ## Install
 
 ```bash
-pip install "audittrace-object-storage @ git+https://github.com/lfdesousa/audittrace-object-storage.git@v0.1.0"
+pip install "audittrace-object-storage @ git+https://github.com/lfdesousa/audittrace-object-storage.git@v0.2.0"
 ```
 
 ## Usage
@@ -39,6 +39,33 @@ provider = create_provider(config)
 with provider.get_object("memory-shared", "episodic/2026-05-21.md") as reader:
     content = reader.read().decode("utf-8")
 ```
+
+## Staged write
+
+For bytes that arrive piece by piece, with the length not known, and that must not become an object until the caller says so:
+
+```python
+with provider.staged_put("memory-shared", "quarantine/abc/original", "image/png") as staged:
+    for piece in pieces:
+        staged.write(piece)   # full 5 MiB parts go to the store as they fill
+    staged.seal()             # the last part is sent; still no object
+    staged.commit()           # the object exists from here
+```
+
+Leaving the block without `commit()` aborts: no object and no parts. `staged.abort()` does it at once, for a refused file. An abort from another thread waits for the running call, so in asyncio code leave the block only after the worker thread has returned where you can. After a part failed to store, only an abort is left.
+
+Run `staged_put` itself where cancellation cannot orphan it: a task cancelled while the upload is being opened in a thread has no object to abort it with. The store needs the right to abort (`s3:AbortMultipartUpload`) on the key, and should expire incomplete uploads left by a killed process.
+
+## Running the tests
+
+The `staged_put` tests need a real MinIO and fail (never skip) without one:
+
+```bash
+export STAGED_PUT_TEST_ENDPOINT=127.0.0.1:9000 STAGED_PUT_TEST_USER=... STAGED_PUT_TEST_PASSWORD=...
+make test
+```
+
+CI starts one from the private image mirror `ghcr.io/lfdesousa/audittrace-minio`, so this repository needs read access to that package.
 
 ## Discipline
 

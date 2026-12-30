@@ -27,6 +27,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 from audittrace_object_storage.provider import S3ObjectStorageProvider
+from audittrace_object_storage.staged import StagedObject
 from audittrace_object_storage.types import (
     ObjectMetadata,
     ObjectNotFoundError,
@@ -57,6 +58,48 @@ def _translate_client_error(exc: ClientError) -> ObjectStorageError:
         return ObjectNotFoundError(str(exc))
     code = exc.response.get("Error", {}).get("Code", "Unknown")
     return ObjectStorageError(f"{code}: {exc}")
+
+
+class _AWSStagedObject(StagedObject):
+    """A multipart upload of ``boto3``."""
+
+    def __init__(self, client: Any, bucket: str, key: str, upload_id: str) -> None:
+        super().__init__(bucket, key)
+        self._client, self._upload_id = client, upload_id
+
+    def _send_part(self, number: int, data: bytes) -> str:
+        try:
+            sent = self._client.upload_part(
+                Bucket=self.bucket,
+                Key=self.key,
+                UploadId=self._upload_id,
+                PartNumber=number,
+                Body=data,
+            )
+        except ClientError as exc:
+            raise _translate_client_error(exc) from exc
+        return str(sent["ETag"])
+
+    def _complete(self, parts: list[tuple[int, str]]) -> None:
+        try:
+            self._client.complete_multipart_upload(
+                Bucket=self.bucket,
+                Key=self.key,
+                UploadId=self._upload_id,
+                MultipartUpload={
+                    "Parts": [{"PartNumber": n, "ETag": etag} for n, etag in parts]
+                },
+            )
+        except ClientError as exc:
+            raise _translate_client_error(exc) from exc
+
+    def _abort(self) -> None:
+        try:
+            self._client.abort_multipart_upload(
+                Bucket=self.bucket, Key=self.key, UploadId=self._upload_id
+            )
+        except ClientError as exc:
+            raise _translate_client_error(exc) from exc
 
 
 class AWSObjectStorageProvider(S3ObjectStorageProvider):
@@ -190,6 +233,23 @@ class AWSObjectStorageProvider(S3ObjectStorageProvider):
                 },
             )
             raise _translate_client_error(exc) from exc
+
+    def staged_put(
+        self, bucket: str, key: str, content_type: str | None = None
+    ) -> StagedObject:
+        logger.debug(
+            "staged_put",
+            extra={"bucket": bucket, "key": key, "backend": "aws"},
+        )
+        try:
+            created = self._client.create_multipart_upload(
+                Bucket=bucket,
+                Key=key,
+                ContentType=content_type or "application/octet-stream",
+            )
+        except ClientError as exc:
+            raise _translate_client_error(exc) from exc
+        return _AWSStagedObject(self._client, bucket, key, created["UploadId"])
 
     def stat_object(self, bucket: str, key: str) -> ObjectMetadata:
         logger.debug(

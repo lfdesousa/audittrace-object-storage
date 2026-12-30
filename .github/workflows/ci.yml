@@ -19,6 +19,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
 
+    # packages: read is for the private MinIO mirror (the package must also grant
+    # this repository access, in the package settings)
+    permissions:
+      contents: read
+      packages: read
+
     steps:
       - uses: actions/checkout@v6
 
@@ -37,6 +43,30 @@ jobs:
 
       - name: Install dependencies
         run: bash scripts/install-locked.sh pip dev
+
+      # The real-store tests of staged_put need a store; without one they FAIL.
+      # Its root credentials are made here and die with the runner.
+      - name: Start the real object store (private MinIO mirror)
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STORE_IMAGE: ghcr.io/lfdesousa/audittrace-minio:RELEASE.2025-04-22T22-12-26Z-frozen-sep26@sha256:3f97c5651cb6662b880c787a232b6b34fec8d8922e08d6617b25d241a21164bb
+        run: |
+          set -euo pipefail
+          echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull --quiet "$STORE_IMAGE"
+          docker logout ghcr.io
+          export MINIO_ROOT_USER="ci$(openssl rand -hex 8)"
+          export MINIO_ROOT_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$MINIO_ROOT_PASSWORD"
+          docker run --detach --name staged-put-store --publish 127.0.0.1:9000:9000 \
+            --env MINIO_ROOT_USER --env MINIO_ROOT_PASSWORD "$STORE_IMAGE" server /data
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:9000/minio/health/ready
+          {
+            echo "STAGED_PUT_TEST_ENDPOINT=127.0.0.1:9000"
+            echo "STAGED_PUT_TEST_USER=$MINIO_ROOT_USER"
+            echo "STAGED_PUT_TEST_PASSWORD=$MINIO_ROOT_PASSWORD"
+          } >> "$GITHUB_ENV"
 
       - name: Lint
         run: ruff check src/ tests/

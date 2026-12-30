@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "audittrace-object-storage"
-version = "0.1.1"
+version = "0.2.0"
 description = "Object-storage provider abstraction shared by AuditTrace-AI and audittrace-content-control. MinIO + AWS S3 backends, IRSA-native auth, per-file 90%+ coverage gate."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -21,7 +21,8 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "minio>=7.2.0",
+    # pinned: staged_put uses its multipart methods, which are underscore methods
+    "minio==7.2.20",
     "boto3>=1.26.0",
     "botocore>=1.29.0",
 ]
