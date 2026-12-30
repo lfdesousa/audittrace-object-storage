@@ -1,7 +1,7 @@
 """S3ObjectStorageProvider — the abstract base class.
 
 Derived from the union of consumer call sites in AT-AI + content-control
-(2026-05-21 inventory). Seven methods; no `__getattr__` escape hatch;
+(2026-05-21 inventory), plus ``staged_put``. Eight methods; no `__getattr__` escape hatch;
 backends MUST implement every method explicitly.
 
 The ABC surface intentionally excludes minio-specific extras
@@ -20,6 +20,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from typing import BinaryIO
 
+from audittrace_object_storage.staged import StagedObject
 from audittrace_object_storage.types import ObjectMetadata, ObjectReader
 
 
@@ -60,6 +61,17 @@ class S3ObjectStorageProvider(ABC):
         ``data`` is a file-like object positioned at the start of the
         payload; ``length`` is the byte length (backends require it for
         chunked upload). ``content_type`` is optional.
+        """
+
+    @abstractmethod
+    def staged_put(
+        self, bucket: str, key: str, content_type: str | None = None
+    ) -> StagedObject:
+        """Open a staged write to ``bucket/key`` (a context manager).
+
+        Pieces are written as they arrive, the length need not be known, and the object
+        exists only after ``commit()``. Leaving the block without a commit aborts: no
+        object, no parts. See :mod:`audittrace_object_storage.staged`.
         """
 
     @abstractmethod

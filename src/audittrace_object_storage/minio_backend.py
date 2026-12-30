@@ -21,9 +21,11 @@ from typing import BinaryIO
 
 from minio import Minio
 from minio.commonconfig import CopySource
+from minio.datatypes import Part
 from minio.error import S3Error
 
 from audittrace_object_storage.provider import S3ObjectStorageProvider
+from audittrace_object_storage.staged import StagedObject
 from audittrace_object_storage.types import (
     ObjectMetadata,
     ObjectNotFoundError,
@@ -55,6 +57,48 @@ def _translate_s3_error(exc: S3Error) -> ObjectStorageError:
     if exc.code == "NoSuchKey":
         return ObjectNotFoundError(str(exc))
     return ObjectStorageError(f"{exc.code}: {exc}")
+
+
+class _MinIOStagedObject(StagedObject):
+    """A multipart upload of the ``minio`` client. Its part methods are underscore methods
+    of minio-py (no public multipart API): pinned and guarded by the real-store tests."""
+
+    def __init__(self, client: Minio, bucket: str, key: str, upload_id: str) -> None:
+        super().__init__(bucket, key)
+        self._client, self._upload_id = client, upload_id
+
+    def _send_part(self, number: int, data: bytes) -> str:
+        try:
+            return str(
+                self._client._upload_part(
+                    self.bucket, self.key, data, {}, self._upload_id, number
+                )
+            )
+        except S3Error as exc:
+            raise _translate_s3_error(exc) from exc
+
+    def _complete(self, parts: list[tuple[int, str]]) -> None:
+        try:
+            self._client._complete_multipart_upload(
+                self.bucket,
+                self.key,
+                self._upload_id,
+                [Part(n, etag) for n, etag in parts],
+            )
+        except S3Error as exc:
+            raise _translate_s3_error(exc) from exc
+
+    def _abort(self) -> None:
+        try:
+            self._client._abort_multipart_upload(self.bucket, self.key, self._upload_id)
+        except S3Error as exc:
+            if exc.code == "NoSuchUpload":  # already gone: nothing is left to drop
+                logger.debug(
+                    "staged_put abort: NoSuchUpload treated as done",
+                    extra={"bucket": self.bucket, "key": self.key},
+                )
+                return
+            raise _translate_s3_error(exc) from exc
 
 
 class MinIOObjectStorageProvider(S3ObjectStorageProvider):
@@ -144,6 +188,22 @@ class MinIOObjectStorageProvider(S3ObjectStorageProvider):
                 extra={"bucket": bucket, "key": key, "code": exc.code},
             )
             raise _translate_s3_error(exc) from exc
+
+    def staged_put(
+        self, bucket: str, key: str, content_type: str | None = None
+    ) -> StagedObject:
+        logger.debug(
+            "staged_put",
+            extra={"bucket": bucket, "key": key, "backend": "minio"},
+        )
+        headers: dict[str, str | list[str] | tuple[str]] = {
+            "Content-Type": content_type or "application/octet-stream"
+        }
+        try:
+            upload_id = self._client._create_multipart_upload(bucket, key, headers)
+        except S3Error as exc:
+            raise _translate_s3_error(exc) from exc
+        return _MinIOStagedObject(self._client, bucket, key, upload_id)
 
     def stat_object(self, bucket: str, key: str) -> ObjectMetadata:
         logger.debug(

@@ -14,6 +14,11 @@ from audittrace_object_storage.factory import (
 )
 from audittrace_object_storage.minio_backend import MinIOObjectStorageProvider
 from audittrace_object_storage.provider import S3ObjectStorageProvider
+from audittrace_object_storage.staged import (
+    PART_BYTES,
+    StagedObject,
+    StagedWriteStateError,
+)
 from audittrace_object_storage.types import (
     ObjectMetadata,
     ObjectNotFoundError,
@@ -32,9 +37,12 @@ __all__ = [
     "ObjectStorageConfig",
     "ObjectStorageConfigError",
     "ObjectStorageError",
+    "PART_BYTES",
     "QuarantinedObjectAccessError",
     "S3ObjectStorageProvider",
+    "StagedObject",
+    "StagedWriteStateError",
     "create_provider",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
