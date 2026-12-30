@@ -2,9 +2,11 @@
 
 ``with provider.staged_put(bucket, key) as staged:`` then ``staged.write(piece)`` any
 number of times, ``staged.seal()`` when the last byte is written, and ``staged.commit()``
-once. Leaving the block WITHOUT a commit (an exception, an early return, a cancelled
-task) aborts the write: the store keeps no object and no parts. ``staged.abort()`` does
-the same at once, for a file that is refused while the block goes on.
+once. Leaving the block without a call to ``commit`` (an exception, an early return, a
+cancelled task) aborts the write: the store keeps no object and no parts.
+``staged.abort()`` does the same at once, for a file that is refused while the block goes
+on. An abort that the store did not take can be tried again: by another ``abort()``, and
+by the block exit.
 
 At most one part (``PART_BYTES``) is held in memory while writing, and NOTHING after
 ``seal()`` or ``abort()``: a caller that commits many staged writes together (after its
@@ -15,6 +17,13 @@ One writer, calls in order. An abort (and so the end of the block) may come from
 thread while a call is still running, as when an asyncio task is cancelled during
 ``asyncio.to_thread(staged.write, piece)``: it WAITS for that call. A part that reaches
 the store after the abort would stay there as an incomplete upload.
+
+Every call here blocks. ``abort()`` and the block exit do store I/O too (and can wait for
+a running call), so an asyncio caller runs them in a thread, like ``write`` and
+``commit``: after a commit, or after an abort that succeeded, the block exit does none.
+
+A process that is killed aborts nothing: the store needs a lifecycle rule that expires
+incomplete multipart uploads.
 
 Backends implement three small steps (send one part, complete, abort); this class owns
 the buffering and the life cycle, so both backends behave the same.
@@ -35,7 +44,7 @@ logger = logging.getLogger(__name__)
 #: The size of every part but the last. 5 MiB is the least S3 and MinIO accept.
 PART_BYTES = 5 * 1024 * 1024
 
-#: ``failed``: a part was not stored, so only an abort is left.
+#: ``failed``: a part was not stored, or an abort was not taken. Only an abort is left.
 _State = Literal["open", "sealed", "failed", "committed", "aborted"]
 
 
@@ -113,16 +122,18 @@ class StagedObject(ABC):
     def abort(self) -> None:
         """Drop the write now: the bytes held here and every part at the store.
 
-        A second call does nothing. A store that refuses the abort raises.
+        A store that refuses the abort raises, and the abort can be called again (the
+        block exit does so). After an abort that succeeded, a call does nothing.
         """
         with self._lock:
             if self._state == "aborted":
                 return
             self._require("abort", "open", "sealed", "failed")
-            self._state = "aborted"
+            self._state = "failed"  # stays so if the store does not take the abort
             # a new buffer: clearing the old one raises while anything still views it
             self._buffer = bytearray()
             self._abort()
+            self._state = "aborted"
 
     def __enter__(self) -> Self:
         return self

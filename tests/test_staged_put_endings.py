@@ -12,11 +12,17 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from _staged_store import BUCKET, open_uploads, payload_of
+from botocore.exceptions import ClientError
 from minio import Minio
+from minio.error import S3Error
 
+from audittrace_object_storage.aws_backend import _AWSStagedObject
+from audittrace_object_storage.minio_backend import _MinIOStagedObject
 from audittrace_object_storage.provider import S3ObjectStorageProvider
 from audittrace_object_storage.staged import (
     PART_BYTES,
@@ -32,7 +38,7 @@ CANCEL_ROUNDS = 200
 class _Fake(StagedObject):
     """Records the calls; can fail a send or an abort, or hold a send open."""
 
-    def __init__(self, *, send_fails: int = 0, abort_fails: bool = False) -> None:
+    def __init__(self, *, send_fails: int = 0, abort_fails: int = 0) -> None:
         super().__init__("b", "k")
         self.events: list[str] = []
         self.send_fails = send_fails
@@ -60,6 +66,7 @@ class _Fake(StagedObject):
     def _abort(self) -> None:
         self.events.append("abort")
         if self.abort_fails:
+            self.abort_fails -= 1
             raise ObjectStorageError("AccessDenied")
 
 
@@ -178,11 +185,66 @@ class TestARefusedFileIsAbortedAtOnce:
                 staged.abort()
         assert "abort" not in staged.events
 
-    def test_a_failed_abort_is_told_to_the_caller(self) -> None:
-        with _Fake(abort_fails=True) as staged:
+    def test_a_failed_abort_is_told_to_the_caller_and_tried_again(self) -> None:
+        with _Fake(abort_fails=1) as staged:
+            staged.write(b"abc")
             with pytest.raises(ObjectStorageError, match="AccessDenied"):
                 staged.abort()
-        assert staged.events == ["abort"]
+            for call in (partial(staged.write, b"y"), staged.seal, staged.commit):
+                with pytest.raises(StagedWriteStateError):
+                    call()
+            assert len(staged._buffer) == 0
+            staged.abort()
+            staged.abort()  # done now: nothing more is sent
+        assert staged.events == ["abort", "abort"]
+
+    def test_the_block_exit_tries_a_failed_abort_again(self) -> None:
+        with _Fake(abort_fails=1) as staged:
+            with pytest.raises(ObjectStorageError, match="AccessDenied"):
+                staged.abort()
+        assert staged.events == ["abort", "abort"]
+
+    def test_an_abort_that_failed_at_the_exit_can_still_be_retried(self) -> None:
+        with pytest.raises(ObjectStorageError), _Fake(abort_fails=1) as staged:
+            pass
+        staged.abort()
+        assert staged.events == ["abort", "abort"]
+
+
+# --- what each backend does with a refused abort (no store) ------------------------
+
+
+def _refusing(backend: str, code: str) -> StagedObject:
+    """A staged write of ``backend`` whose client refuses the abort with ``code``."""
+    client = MagicMock()
+    if backend == "minio":
+        client._abort_multipart_upload.side_effect = S3Error(
+            MagicMock(), code, "refused", "/b/k", "request", "host"
+        )
+        return _MinIOStagedObject(client, "b", "k", "upload")
+    status = 404 if code.startswith("NoSuch") else 403
+    # the shape botocore raises; only the two fields the backend reads are filled
+    refusal: Any = {
+        "Error": {"Code": code},
+        "ResponseMetadata": {"HTTPStatusCode": status},
+    }
+    client.abort_multipart_upload.side_effect = ClientError(
+        refusal, "AbortMultipartUpload"
+    )
+    return _AWSStagedObject(client, "b", "k", "upload")
+
+
+@pytest.mark.parametrize("backend", ["minio", "s3"])
+def test_an_abort_of_an_upload_that_is_already_gone_is_done(backend: str) -> None:
+    with _refusing(backend, "NoSuchUpload") as staged:
+        staged.abort()
+
+
+@pytest.mark.parametrize("code", ["AccessDenied", "NoSuchBucket", "InternalError"])
+@pytest.mark.parametrize("backend", ["minio", "s3"])
+def test_any_other_refusal_of_an_abort_is_raised(backend: str, code: str) -> None:
+    with pytest.raises(ObjectStorageError), _refusing(backend, code):
+        pass
 
 
 # --- a real store -------------------------------------------------------------------
@@ -194,7 +256,10 @@ def test_a_task_cancelled_mid_write_leaves_no_incomplete_upload(
 ) -> None:
     """The task is cancelled while a worker thread still writes, ``CANCEL_ROUNDS`` times
     in all per backend: no object and no incomplete upload is left, listed after the
-    worker thread has ended."""
+    worker thread has ended.
+
+    RustFS drops a part that lands after an abort, so on it this cannot show a missing
+    wait (MinIO can): the tests on the fake backend above guard the lock."""
     payload = payload_of(PART_BYTES + 1)
     mid_write = 0
 
@@ -245,9 +310,9 @@ def test_a_task_cancelled_mid_write_leaves_no_incomplete_upload(
 def test_a_refusal_of_the_store_is_an_object_storage_error(
     provider: S3ObjectStorageProvider, root: Minio, step: str
 ) -> None:
-    """The upload is removed under the writer (the bucket name, for the abort: the store
-    accepts an abort of an upload it no longer has): the store refuses the step, and the
-    refusal comes out as the library's error."""
+    """The store refuses the step (the upload is removed under the writer; for the
+    abort, the bucket name is changed), and the refusal comes out as the library's
+    error."""
     key = f"gone/{uuid.uuid4()}"
     with provider.staged_put(BUCKET, key) as staged:
         if step == "complete":
@@ -265,9 +330,44 @@ def test_a_refusal_of_the_store_is_an_object_storage_error(
                 staged.commit()
             else:
                 staged.abort()
-        if step == "abort":
-            staged.bucket = real_bucket
-            staged._abort()
+        staged.bucket = real_bucket
+    assert open_uploads(root, key) == 0
+
+
+def test_the_real_store_takes_an_abort_of_an_upload_it_no_longer_has(
+    provider: S3ObjectStorageProvider, root: Minio
+) -> None:
+    """A retry after a lost answer, or an upload the store's own expiry removed."""
+    key = f"twice/{uuid.uuid4()}"
+    with provider.staged_put(BUCKET, key) as staged:
+        staged.write(b"abc")
+        staged._abort()
+        staged.abort()
+    assert open_uploads(root, key) == 0
+
+
+@pytest.mark.parametrize("again", ["abort", "the block exit"])
+def test_an_abort_that_failed_once_leaves_no_incomplete_upload(
+    provider: S3ObjectStorageProvider, root: Minio, again: str
+) -> None:
+    key = f"retry/{uuid.uuid4()}"
+    with provider.staged_put(BUCKET, key) as staged:
+        send_abort = staged._abort
+        failures = [ObjectStorageError("the answer was lost")]
+
+        def flaky() -> None:
+            if failures:
+                raise failures.pop()
+            send_abort()
+
+        staged._abort = flaky  # type: ignore[method-assign]
+        staged.write(b"x" * PART_BYTES)
+        with pytest.raises(ObjectStorageError, match="lost"):
+            staged.abort()
+        assert open_uploads(root, key) == 1, "control: the upload is still there"
+        if again == "abort":
+            staged.abort()
+            assert open_uploads(root, key) == 0
     assert open_uploads(root, key) == 0
 
 

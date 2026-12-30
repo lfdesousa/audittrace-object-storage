@@ -1,6 +1,6 @@
 """The REAL store of the ``staged_put`` tests.
 
-``STAGED_PUT_TEST_ENDPOINT`` (host:port, plain HTTP) with root credentials in
+An S3 store (CI: RustFS). ``STAGED_PUT_TEST_ENDPOINT`` (host:port, plain HTTP) with root credentials in
 ``STAGED_PUT_TEST_USER`` and ``STAGED_PUT_TEST_PASSWORD``. A missing variable is a
 FAILURE, never a skip.
 """
@@ -33,5 +33,6 @@ def payload_of(size: int) -> bytes:
 
 
 def open_uploads(root: Minio, key: str) -> int:
-    """Incomplete multipart uploads of ``key``. MinIO lists only by the exact key."""
+    """Incomplete multipart uploads of ``key`` (by the exact key: MinIO lists no other
+    way)."""
     return len(list(root._list_multipart_uploads(BUCKET, prefix=key).uploads))

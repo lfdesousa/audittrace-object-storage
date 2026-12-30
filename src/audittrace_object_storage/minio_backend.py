@@ -92,6 +92,12 @@ class _MinIOStagedObject(StagedObject):
         try:
             self._client._abort_multipart_upload(self.bucket, self.key, self._upload_id)
         except S3Error as exc:
+            if exc.code == "NoSuchUpload":  # already gone: nothing is left to drop
+                logger.debug(
+                    "staged_put abort: NoSuchUpload treated as done",
+                    extra={"bucket": self.bucket, "key": self.key},
+                )
+                return
             raise _translate_s3_error(exc) from exc
 
 

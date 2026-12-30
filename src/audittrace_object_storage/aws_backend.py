@@ -99,6 +99,13 @@ class _AWSStagedObject(StagedObject):
                 Bucket=self.bucket, Key=self.key, UploadId=self._upload_id
             )
         except ClientError as exc:
+            # already gone: nothing is left to drop (other 404s still raise)
+            if exc.response.get("Error", {}).get("Code") == "NoSuchUpload":
+                logger.debug(
+                    "staged_put abort: NoSuchUpload treated as done",
+                    extra={"bucket": self.bucket, "key": self.key},
+                )
+                return
             raise _translate_client_error(exc) from exc
 
 

@@ -52,20 +52,25 @@ with provider.staged_put("memory-shared", "quarantine/abc/original", "image/png"
     staged.commit()           # the object exists from here
 ```
 
-Leaving the block without `commit()` aborts: no object and no parts. `staged.abort()` does it at once, for a refused file. An abort from another thread waits for the running call, so in asyncio code leave the block only after the worker thread has returned where you can. After a part failed to store, only an abort is left.
+Leaving the block without a call to `commit()` aborts: no object and no parts. `staged.abort()` does it at once, for a refused file. An abort the store did not take can be tried again (another `abort()`, or the block exit). After a part failed to store, only an abort is left.
 
-Run `staged_put` itself where cancellation cannot orphan it: a task cancelled while the upload is being opened in a thread has no object to abort it with. The store needs the right to abort (`s3:AbortMultipartUpload`) on the key, and should expire incomplete uploads left by a killed process.
+In asyncio code, `abort()` and the block exit do store I/O, and an abort waits for a call that is still running. Run them in a thread, like `write` and `commit`: end the write with `await asyncio.to_thread(staged.commit)` or `await asyncio.to_thread(staged.abort)`, shielded from cancellation; after that the block exit does no I/O.
+
+Run `staged_put` itself where cancellation cannot orphan it: a task cancelled while the upload is being opened in a thread has no object to abort it with.
+
+### What the deployment must provide
+
+- **The abort grant.** `s3:AbortMultipartUpload` on every key written this way. Without it the parts stay (the failed abort is logged with its stack).
+- **A lifecycle rule** on the bucket with `AbortIncompleteMultipartUpload`. A killed process aborts nothing, and a part whose client gave up can still land after an abort: the rule is the only cleaner of those.
 
 ## Running the tests
 
-The `staged_put` tests need a real MinIO and fail (never skip) without one:
+The `staged_put` tests need a real S3 store and fail (never skip) without one. CI uses RustFS, pinned by digest (see the workflow):
 
 ```bash
 export STAGED_PUT_TEST_ENDPOINT=127.0.0.1:9000 STAGED_PUT_TEST_USER=... STAGED_PUT_TEST_PASSWORD=...
 make test
 ```
-
-CI starts one from the private image mirror `ghcr.io/lfdesousa/audittrace-minio`, so this repository needs read access to that package.
 
 ## Discipline
 
